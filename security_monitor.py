@@ -2,13 +2,18 @@
 """
 Security Alert Monitor v1
 Sources : CISA Alerts RSS, GitHub Advisory Database, OSV, GitHub Security Blog, Bleeping Computer, Krebs on Security
-Routing : HIGH/CRITICAL -> email  |  MEDIUM -> email
+Routing : immediate email only for a new CRITICAL/HIGH exposure (or one whose
+          version could not be checked) and for CRITICAL incident news.
+          Everything else goes into one daily digest whose body is the live
+          list from the advisory ledger (reconcile.py): what is still exposed
+          right now, with its age, not every advisory that was ever published.
 Delivery: Fastmail SMTP
 Schedule: Every 60 minutes via launchd
 
 Usage:
-  python security_monitor.py            # normal run
-  python security_monitor.py --test     # send a test email and exit
+  python security_monitor.py                   # normal run
+  python security_monitor.py --test            # send a test email and exit
+  python security_monitor.py --digest-preview  # print today's digest, send nothing
 """
 
 import json
@@ -30,6 +35,8 @@ import yaml
 from anthropic import Anthropic
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
+
+import reconcile  # deterministic advisory ledger + shared project list (no secrets needed)
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 BASE_DIR   = Path(__file__).parent
@@ -190,7 +197,7 @@ def build_stack_context(installed: dict | None = None) -> str:
     npm_packages:    set[str] = set(installed.get("npm",  {}).keys()) if installed else set()
     python_packages: set[str] = set(installed.get("pypi", {}).keys()) if installed else set()
 
-    for raw_path in stack.get("project_paths", []):
+    for raw_path in reconcile.project_paths(STACK_FILE):
         project = Path(raw_path).expanduser()
         if not project.exists():
             log.warning(f"Project path not found, skipping: {project}")
@@ -304,9 +311,7 @@ def build_installed_versions() -> dict[str, dict[str, list[tuple[str, str, str]]
     result: dict[str, dict[str, list[tuple[str, str, str]]]] = {
         "npm": {}, "pypi": {}, "go": {}, "rubygems": {}, "composer": {},
     }
-    stack_cfg = yaml.safe_load(STACK_FILE.read_text())
-
-    for raw_path in stack_cfg.get("project_paths", []):
+    for raw_path in reconcile.project_paths(STACK_FILE):
         project = Path(raw_path).expanduser()
         if not project.exists():
             continue
@@ -1292,11 +1297,52 @@ def _is_no_action_needed(adv: Advisory, hits: list[dict]) -> bool:
     return all(h["exposed"] is False for h in hits)  # installed, but every version is safe
 
 
+# Advisories routed to the daily digest during this run; main() persists them
+# in state.json so they survive until the digest is actually delivered.
+_DIGEST_QUEUE: list[dict] = []
+
+
+def _email_route(adv: Advisory, severity: str, hits: list[dict]) -> str:
+    """"now" = its own email this run; "digest" = listed in the daily digest.
+
+    Immediate email is kept for the two cases that cannot wait a day:
+      - a CRITICAL/HIGH advisory where an installed version is exposed, or
+        could not be compared (uncertain is never treated as safe);
+      - CRITICAL incident news with no version data (supply-chain compromises).
+    A Windows-only package advisory goes to the digest: nothing here runs Windows.
+    Exposed advisories also appear in the digest's live list every day until
+    the lockfiles clear them, so nothing routed to "digest" is dropped.
+    """
+    if severity not in ("CRITICAL", "HIGH"):
+        return "digest"
+    if not adv.affected_ranges:
+        return "now" if severity == "CRITICAL" else "digest"
+    if re.search(r"(?<!non-)\bWindows\b", adv.title) and sys.platform != "win32":
+        return "digest"
+    return "now"
+
+
+def _queue_for_digest(adv: Advisory, severity: str, reason: str, filename: str,
+                      hits: list[dict]) -> None:
+    _DIGEST_QUEUE.append({
+        "queued":   datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"),
+        "severity": severity,
+        "source":   adv.source,
+        "title":    adv.title,
+        "url":      adv.url,
+        "reason":   reason,
+        "filename": filename,
+        "kind":     "package" if adv.affected_ranges else "news",
+        "exposure": _exposure_text(hits, source=adv.source, has_ranges=bool(adv.affected_ranges)),
+    })
+    log.info(f"Queued for daily digest: [{severity}] {adv.id} — {adv.title[:70]}")
+
+
 def send_alerts(to_notify: list[tuple[Advisory, str, str]],
                 installed: dict[str, dict[str, list[tuple[str, str, str]]]]) -> tuple[int, int]:
     """
-    Send individual emails for CRITICAL/HIGH.
-    Batch MEDIUMs into a single digest.
+    Investigate every relevant advisory and write its triage file, then route
+    it (see _email_route): its own email now, or the daily digest.
     Subject line is prefixed with ⚠️ EXPOSED when exposure is confirmed.
 
     Advisories with a definitive no-action verdict (affected package not installed,
@@ -1329,6 +1375,10 @@ def send_alerts(to_notify: list[tuple[Advisory, str, str]],
             suppressed += 1
             log.info(f"Email suppressed (no action needed — not installed or not affected): "
                      f"[{severity}] {adv.id} — {adv.title[:70]}")
+            continue
+
+        if _email_route(adv, severity, hits) == "digest":
+            _queue_for_digest(adv, severity, reason, filename, hits)
             continue
 
         is_exposed  = any(h["exposed"] is True for h in hits)
@@ -1372,71 +1422,31 @@ def send_alerts(to_notify: list[tuple[Advisory, str, str]],
         _send(subject, html, text)
         emails_sent += 1
 
-    if medium:
-        any_exposed     = False
-        bodies          = []
-        text_parts      = []
-        triage_filenames: list[str] = []
-        included = 0
-        for adv, reason, severity in medium:
-            hits          = check_exposure(adv, installed)
-            investigation = generate_investigation(adv, hits, reason, severity)
-            check_results = run_check_commands(investigation.get("check_commands", []))
-            filename      = write_triage_file(adv, hits, investigation, severity, reason)
+    # MEDIUM never gets its own email: an exposed one shows in the digest's live
+    # list (from its triage file) for as long as it stays exposed.
+    for adv, reason, severity in medium:
+        hits          = check_exposure(adv, installed)
+        investigation = generate_investigation(adv, hits, reason, severity)
+        run_check_commands(investigation.get("check_commands", []))
+        filename      = write_triage_file(adv, hits, investigation, severity, reason)
 
-            # Triage file + RECENT.md entry are recorded for every advisory, even
-            # those whose email we suppress, so the investigative trail is preserved.
-            if filename:
-                recent_entries.append({
-                    "date":     datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"),
-                    "severity": severity,
-                    "title":    adv.title,
-                    "filename": filename,
-                })
+        # Triage file + RECENT.md entry are recorded for every advisory, even
+        # those that never reach an email, so the investigative trail is preserved.
+        if filename:
+            recent_entries.append({
+                "date":     datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"),
+                "severity": severity,
+                "title":    adv.title,
+                "filename": filename,
+            })
 
-            if _is_no_action_needed(adv, hits):
-                suppressed += 1
-                log.info(f"Digest entry suppressed (no action needed — not installed or not affected): "
-                         f"[{severity}] {adv.id} — {adv.title[:70]}")
-                continue
+        if _is_no_action_needed(adv, hits):
+            suppressed += 1
+            log.info(f"Digest entry suppressed (no action needed — not installed or not affected): "
+                     f"[{severity}] {adv.id} — {adv.title[:70]}")
+            continue
 
-            included += 1
-            if any(h["exposed"] is True for h in hits):
-                any_exposed = True
-            bodies.append(_advisory_html(adv, reason, severity, hits) +
-                          _investigation_html(investigation, check_results))
-            text_parts.append(
-                f"[MEDIUM] {adv.source}: {adv.title}\n"
-                f"{_exposure_text(hits, source=adv.source, has_ranges=bool(adv.affected_ranges))}\nWhy: {reason}\n{adv.url}"
-            )
-            if filename:
-                triage_filenames.append(filename)
-
-        # If every MEDIUM advisory was a not-installed/no-action case, send nothing.
-        if not bodies:
-            log.info("MEDIUM digest skipped — all advisories were no-action (not installed / not affected).")
-        else:
-            exposed_tag = "⚠️ EXPOSED · " if any_exposed else ""
-            subject = (f"{exposed_tag}🟡 [MEDIUM] "
-                       f"{included} security advisory{'s' if included > 1 else ''} — action may be needed")
-
-            triage_list_html = ""
-            if triage_filenames:
-                items = "".join(f"<li><code>triage/{f}</code></li>" for f in triage_filenames)
-                triage_list_html = (f'<p style="background:#f5f5f5;padding:6px 10px;border-radius:3px;'
-                                    f'font-family:monospace;font-size:13px">📁 Triage files:<ul style="margin:4px 0">'
-                                    f'{items}</ul></p>')
-            triage_list_text = ("\nTriage files:\n" + "\n".join(f"  triage/{f}" for f in triage_filenames) + "\n"
-                                ) if triage_filenames else ""
-
-            html = f"""<!DOCTYPE html><html><body style="font-family:sans-serif;max-width:700px;margin:0 auto;padding:20px">
-  <h2 style="color:{SEVERITY_COLOUR['MEDIUM']}">Medium Severity Digest</h2>
-  {"".join(bodies)}
-  {triage_list_html}
-  <p style="color:#999;font-size:12px;margin-top:32px">Security Monitor · every 60 min</p>
-</body></html>"""
-            _send(subject, html, "\n\n---\n\n".join(text_parts) + triage_list_text)
-            emails_sent += 1
+        _queue_for_digest(adv, severity, reason, filename, hits)
 
     if recent_entries:
         update_recent(recent_entries)
@@ -1461,9 +1471,101 @@ def _send(subject: str, body_html: str, body_text: str):
     log.info(f"Email sent: {subject[:80]}")
 
 
+# ── Advisory ledger + daily digest ────────────────────────────────────────────
+# Local hour from which the first run of the day sends the digest. The digest
+# goes out EVERY day, also when nothing is live: it is the heartbeat that says
+# the scanner and the ledger ran. A day without one means the job is down.
+DIGEST_HOUR = 7
+
+
+def _run_reconcile(dry_run: bool = False) -> tuple[dict | None, str | None]:
+    """Re-check every triage file against today's lockfiles. Returns
+    (ledger, None) or (None, error) — a crash is reported, never swallowed."""
+    try:
+        ledger = reconcile.run(dry_run=dry_run, token=GITHUB_TOKEN)
+    except Exception as e:
+        log.error(f"Reconcile FAILED: {type(e).__name__}: {e}")
+        return None, f"{type(e).__name__}: {e}"
+    c = ledger["counts"]
+    log.info(f"Reconcile: {c['live_act']} to act on, {c['live_low']} low, {c['accepted']} accepted, "
+             f"{c['unverified']} unverified, {c['cleared']} cleared, {c['watched']} watched; "
+             f"{c['triage_files_updated']} triage file(s) updated, {c['advisories_fetched']} range(s) fetched")
+    for err in ledger["errors"]:
+        log.error(f"Reconcile: {err}")
+    return ledger, None
+
+
+def build_digest(state: dict, ledger: dict | None, ledger_error: str | None) -> tuple[str, str]:
+    """(subject, plain-text body) for the daily digest."""
+    today  = datetime.now().strftime("%Y-%m-%d")
+    queue  = state.get("digest_queue", [])
+    since  = state.get("last_digest_date") or today
+    lines  = [f"Security digest — {today}", "=" * 60, ""]
+
+    if ledger is None:
+        problem = True
+        counts  = "RECONCILE FAILED"
+        lines += ["!! RECONCILE FAILED — the live list below is MISSING, not empty.",
+                  f"   {ledger_error}",
+                  "   Run: ~/.venv/bin/python ~/security-alerts/reconcile.py run --dry-run", ""]
+    else:
+        c = ledger["counts"]
+        problem = bool(ledger["errors"]) or c["unverified"] > 0
+        counts  = f"{c['live_act']} to act on, {c['live_low']} low, {c['unverified']} unverified"
+        lines  += [reconcile.render_report(ledger, cleared_since=since), ""]
+
+    lines += ["-" * 60, f"NEW SINCE LAST DIGEST ({len(queue)}) — advisories and incident news, not yet acted on:"]
+    for q in sorted(queue, key=lambda q: -SEVERITY_RANK.get(q["severity"], 0)):
+        lines += [f"- [{q['severity']}] {q['source']}: {q['title'][:110]}", f"    {q['url']}"]
+        if q.get("kind") == "package":
+            lines += [f"    {q['exposure'].splitlines()[0]}"]
+        if q.get("filename"):
+            lines += [f"    triage/{q['filename']}"]
+    if not queue:
+        lines += ["  none"]
+
+    lines += ["", "-" * 60,
+              f"Heartbeat: scanner ran {datetime.now().strftime('%Y-%m-%d %H:%M')} local; "
+              f"previous digest {state.get('last_digest_date') or 'never'}.",
+              "Demote or accept an alert:  ~/security-alerts/reconcile.py mark GHSA-… "
+              "--not-reachable \"evidence\"   |   --accept \"reason\"",
+              "Security Monitor · scans every 60 min · this digest once a day"]
+    subject = f"{'⚠️ ' if problem else ''}Security digest — {counts}" + (f", {len(queue)} new" if queue else "")
+    return subject, "\n".join(lines)
+
+
+def maybe_send_digest(state: dict, ledger: dict | None, ledger_error: str | None) -> bool:
+    """Send the daily digest if it is due. On a send failure the queue and the
+    date are left untouched, so the next hourly run tries again."""
+    now   = datetime.now()
+    today = now.strftime("%Y-%m-%d")
+    if now.hour < DIGEST_HOUR or state.get("last_digest_date") == today:
+        return False
+    subject, text = build_digest(state, ledger, ledger_error)
+    html = ('<!DOCTYPE html><html><body><pre style="font-family:ui-monospace,Menlo,monospace;'
+            'font-size:13px;white-space:pre-wrap">'
+            + text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            + "</pre></body></html>")
+    try:
+        _send(subject, html, text)
+    except Exception as e:
+        log.error(f"Daily digest FAILED to send (will retry next run): {type(e).__name__}: {e}")
+        return False
+    state["last_digest_date"] = today
+    state["digest_queue"]     = []
+    return True
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 def main():
     log.info("=== Security Monitor run started ===")
+
+    # ── digest preview: print, send nothing, write nothing ────────────────────
+    if "--digest-preview" in sys.argv:
+        ledger, ledger_error = _run_reconcile(dry_run=True)
+        subject, text = build_digest(load_state(), ledger, ledger_error)
+        print(f"Subject: {subject}\n\n{text}")
+        sys.exit(0)
 
     # ── test mode ─────────────────────────────────────────────────────────────
     if "--test" in sys.argv:
@@ -1497,8 +1599,7 @@ def main():
     # Supplement installed with any package.json/requirements.txt entries not in lockfiles
     # (important for packages declared but not yet resolved to a lockfile)
     augmented = {eco: dict(pkgs) for eco, pkgs in installed.items()}
-    stack_cfg = yaml.safe_load(STACK_FILE.read_text())
-    for raw_path in stack_cfg.get("project_paths", []):
+    for raw_path in reconcile.project_paths(STACK_FILE):
         project = Path(raw_path).expanduser()
         for pkg_file in project.rglob("package.json"):
             if "node_modules" in pkg_file.parts or ".claude" in pkg_file.parts:
@@ -1568,13 +1669,24 @@ def main():
     else:
         log.info("No relevant alerts this run.")
 
+    # ── Ledger + daily digest ──────────────────────────────────────────────────
+    # After the new advisories have their triage files, so they are reconciled
+    # in the same run. Runs every hour even when nothing new was fetched: the
+    # lockfiles may have changed.
+    state["digest_queue"] = state.get("digest_queue", []) + _DIGEST_QUEUE
+    ledger, ledger_error  = _run_reconcile()
+    digest_sent           = maybe_send_digest(state, ledger, ledger_error)
+
     # ── Save state ─────────────────────────────────────────────────────────────
     state["seen_ids"] = list(seen_ids)
     save_state(state)
 
-    log.info(f"=== Run complete. {emails_sent} email(s) sent, "
+    log.info(f"=== Run complete. {emails_sent} immediate email(s) sent, "
+             f"{len(_DIGEST_QUEUE)} queued for the digest "
+             f"({len(state['digest_queue'])} waiting), "
              f"{suppressed} suppressed (no action — not installed / not affected). "
-             f"{len(to_notify)} relevant advisories investigated. ===\n")
+             f"{len(to_notify)} relevant advisories investigated. "
+             f"Daily digest: {'sent' if digest_sent else 'not due / not sent'}. ===\n")
 
 
 if __name__ == "__main__":

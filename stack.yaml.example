@@ -32,3 +32,8 @@ runtimes:
 project_paths:
   - ~/your-project-one
   - ~/your-project-two
+
+# Alternative to project_paths: point at a shared JSON list
+# ({"repos": ["name", ...], "paths": {"name": "/elsewhere"}}; default ~/<name>)
+# so other tooling can read the same project list. Takes precedence when set.
+# project_list_file: ~/.config/projects.json
