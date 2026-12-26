@@ -170,6 +170,14 @@ anthropic = Anthropic(api_key=ANTHROPIC_API_KEY)
 SEVERITY_RANK = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "UNKNOWN": 0}
 
 
+# ── Fetch health ──────────────────────────────────────────────────────────────
+# Each fetcher logs and swallows its own error so one dead feed cannot stop the
+# run. That must not make a blind run look like a quiet one: every fetcher also
+# records its name here, and main() holds the cursor / raises the alarm from it.
+FETCH_SOURCES   = ("CISA", "GitHub Blog", "Bleeping Computer", "Krebs", "GitHub Advisory", "OSV")
+_FETCH_FAILURES: set[str] = set()
+
+
 # ── State management ──────────────────────────────────────────────────────────
 def load_state() -> dict:
     if STATE_FILE.exists():
@@ -177,9 +185,13 @@ def load_state() -> dict:
     return {"seen_ids": [], "last_run": None}
 
 
-def save_state(state: dict):
+def save_state(state: dict, cursor: datetime | None = None):
+    """Persist state. `cursor` moves the GitHub Advisory "published since"
+    cursor; pass None to HOLD it (the advisory fetch failed, so the window it
+    covered has not been seen and must be asked for again next run)."""
     state["seen_ids"] = list(set(state["seen_ids"]))[-20_000:]
-    state["last_run"] = datetime.now(timezone.utc).isoformat()
+    if cursor is not None:
+        state["last_run"] = cursor.isoformat()
     STATE_FILE.write_text(json.dumps(state, indent=2))
 
 
@@ -587,6 +599,7 @@ def fetch_cisa() -> list[Advisory]:
             ))
     except Exception as e:
         log.error(f"CISA fetch failed: {e}")
+        _FETCH_FAILURES.add("CISA")
 
     log.info(f"CISA: {len(advisories)} advisories fetched")
     return advisories
@@ -620,6 +633,7 @@ def fetch_github_blog() -> list[Advisory]:
             ))
     except Exception as e:
         log.error(f"GitHub Blog fetch failed: {e}")
+        _FETCH_FAILURES.add("GitHub Blog")
 
     log.info(f"GitHub Blog: {len(advisories)} posts fetched")
     return advisories
@@ -653,6 +667,7 @@ def fetch_bleeping_computer() -> list[Advisory]:
             ))
     except Exception as e:
         log.error(f"Bleeping Computer fetch failed: {e}")
+        _FETCH_FAILURES.add("Bleeping Computer")
 
     log.info(f"Bleeping Computer: {len(advisories)} posts fetched")
     return advisories
@@ -686,6 +701,7 @@ def fetch_krebs() -> list[Advisory]:
             ))
     except Exception as e:
         log.error(f"Krebs fetch failed: {e}")
+        _FETCH_FAILURES.add("Krebs")
 
     log.info(f"Krebs on Security: {len(advisories)} posts fetched")
     return advisories
@@ -745,6 +761,7 @@ def fetch_github_advisories(since: datetime | None) -> list[Advisory]:
             ))
     except Exception as e:
         log.error(f"GitHub Advisory fetch failed: {e}")
+        _FETCH_FAILURES.add("GitHub Advisory")
 
     log.info(f"GitHub Advisory: {len(advisories)} advisories fetched")
     return advisories
@@ -840,6 +857,7 @@ def fetch_osv(installed: dict[str, dict[str, list[tuple[str, str, str]]]]) -> li
                     ))
         except Exception as e:
             log.error(f"OSV batch query failed (chunk {chunk_start}): {e}")
+            _FETCH_FAILURES.add("OSV")
 
     log.info(f"OSV: {len(advisories)} unique advisories fetched")
     return advisories
@@ -1524,6 +1542,13 @@ def build_digest(state: dict, ledger: dict | None, ledger_error: str | None) -> 
     if not queue:
         lines += ["  none"]
 
+    failing = state.get("fetch_failures", {})
+    if failing:
+        problem = True
+        lines += ["", "-" * 60, "!! SOURCES FAILING — the scanner is not seeing these:"]
+        for src, s in failing.items():
+            lines += [f"- {src}: {s['runs']} run(s) in a row, since {_fmt_local(s['since'])}"]
+
     lines += ["", "-" * 60,
               f"Heartbeat: scanner ran {datetime.now().strftime('%Y-%m-%d %H:%M')} local; "
               f"previous digest {state.get('last_digest_date') or 'never'}.",
@@ -1556,9 +1581,80 @@ def maybe_send_digest(state: dict, ledger: dict | None, ledger_error: str | None
     return True
 
 
+def _fmt_local(iso: str) -> str:
+    try:
+        return datetime.fromisoformat(iso).astimezone().strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return iso
+
+
+def track_fetch_health(state: dict, failed: set[str], now: datetime) -> bool:
+    """Record this run's fetch failures in state and alert on a total outage.
+
+    Returns True when EVERY source failed (the run saw nothing).
+
+    The alert usually cannot be delivered while the outage lasts (no network
+    means no SMTP either), so the outage is kept in state["fetch_outage"] until
+    an email about it has actually been sent: either the "all sources failed"
+    alert during it, or the "was blind from … to …" notice on the first run
+    that can reach anything again. A send failure leaves it pending.
+    """
+    # Per-source streaks, shown in the daily digest (a feed that has moved
+    # fails forever while the others keep the run looking healthy).
+    streaks = state.get("fetch_failures", {})
+    for src in FETCH_SOURCES:
+        if src in failed:
+            s = streaks.setdefault(src, {"since": now.isoformat(), "runs": 0})
+            s["runs"] += 1
+        else:
+            streaks.pop(src, None)
+    state["fetch_failures"] = streaks
+
+    all_failed = len(failed) == len(FETCH_SOURCES)
+    outage     = state.get("fetch_outage")
+
+    if all_failed:
+        if outage is None or outage.get("ended"):
+            outage = {"since": now.isoformat(), "runs": 0, "alerted": False}
+        outage["runs"] += 1
+        state["fetch_outage"] = outage
+        log.error(f"ALL {len(FETCH_SOURCES)} SOURCES FAILED — this run saw nothing "
+                  f"(run {outage['runs']} of this outage, since {_fmt_local(outage['since'])}). "
+                  f"Advisory cursor held.")
+        if not outage["alerted"]:
+            text = (f"Every source failed to fetch ({', '.join(FETCH_SOURCES)}).\n"
+                    f"The scanner has seen NOTHING since {_fmt_local(outage['since'])} local.\n"
+                    f"The advisory cursor is held, so the missed window is fetched once a source answers.\n"
+                    f"Log: {LOG_FILE}")
+            try:
+                _send("⚠️ Security monitor — ALL SOURCES FAILED, scanner is blind",
+                      f"<pre>{text}</pre>", text)
+                outage["alerted"] = True
+            except Exception as e:
+                log.error(f"Outage alert could not be sent (kept pending): {type(e).__name__}: {e}")
+        return True
+
+    if outage:
+        outage.setdefault("ended", now.isoformat())
+        still = f" Still failing: {', '.join(sorted(failed))}." if failed else ""
+        text = (f"The scanner could not reach ANY source from {_fmt_local(outage['since'])} "
+                f"to {_fmt_local(outage['ended'])} local ({outage['runs']} run(s)).\n"
+                f"It saw nothing in that time. Sources answer again as of this run.{still}\n"
+                f"The advisory cursor was held, so advisories published during the outage "
+                f"are fetched from this run on.\nLog: {LOG_FILE}")
+        try:
+            _send(f"⚠️ Security monitor — was blind for {outage['runs']} run(s), now recovered",
+                  f"<pre>{text}</pre>", text)
+            state.pop("fetch_outage", None)
+        except Exception as e:
+            log.error(f"Outage notice could not be sent (kept pending): {type(e).__name__}: {e}")
+    return False
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 def main():
     log.info("=== Security Monitor run started ===")
+    run_started = datetime.now(timezone.utc)
 
     # ── digest preview: print, send nothing, write nothing ────────────────────
     if "--digest-preview" in sys.argv:
@@ -1638,6 +1734,11 @@ def main():
     all_advisories.extend(fetch_github_advisories(since))
     all_advisories.extend(fetch_osv(augmented))
 
+    failed     = set(_FETCH_FAILURES)
+    all_failed = track_fetch_health(state, failed, run_started)
+    if failed and not all_failed:
+        log.warning(f"{len(failed)} of {len(FETCH_SOURCES)} sources failed this run: {', '.join(sorted(failed))}")
+
     new_advisories = [a for a in all_advisories if a.id not in seen_ids]
     already_seen_count = len(all_advisories) - len(new_advisories)
     log.info(
@@ -1678,15 +1779,24 @@ def main():
     digest_sent           = maybe_send_digest(state, ledger, ledger_error)
 
     # ── Save state ─────────────────────────────────────────────────────────────
+    # The cursor is the START of this run (anything published while it ran is
+    # asked for again next time) and only moves when the advisory fetch worked.
+    cursor_held = "GitHub Advisory" in failed
     state["seen_ids"] = list(seen_ids)
-    save_state(state)
+    save_state(state, cursor=None if cursor_held else run_started)
 
     log.info(f"=== Run complete. {emails_sent} immediate email(s) sent, "
              f"{len(_DIGEST_QUEUE)} queued for the digest "
              f"({len(state['digest_queue'])} waiting), "
              f"{suppressed} suppressed (no action — not installed / not affected). "
              f"{len(to_notify)} relevant advisories investigated. "
-             f"Daily digest: {'sent' if digest_sent else 'not due / not sent'}. ===\n")
+             f"Daily digest: {'sent' if digest_sent else 'not due / not sent'}. "
+             f"Sources: {len(FETCH_SOURCES) - len(failed)}/{len(FETCH_SOURCES)} ok"
+             f"{' — failed: ' + ', '.join(sorted(failed)) if failed else ''}"
+             f"{'; advisory cursor HELD' if cursor_held else ''}. ===\n")
+
+    if all_failed:
+        sys.exit(1)   # explicit failure for launchd: the run did no work
 
 
 if __name__ == "__main__":
