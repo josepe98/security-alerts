@@ -724,24 +724,64 @@ def fetch_krebs() -> list[Advisory]:
     return advisories
 
 
+GH_ADVISORY_MAX_PAGES = 30   # 100 per page
+
+
+def _gh_time(value: str | None) -> datetime | None:
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
+    except ValueError:
+        return None
+
+
 def fetch_github_advisories(since: datetime | None) -> list[Advisory]:
+    """Reviewed advisories that are NEW since `since`: published, or reviewed
+    by GitHub, after it.
+
+    An advisory keeps its original publish date when GitHub reviews it later —
+    often days or weeks later, and it only shows in the reviewed list from then.
+    Asking for `published > since` therefore never returns it (in a ten-day
+    sample that was more than half of all newly reviewed advisories). So ask
+    for everything `modified` since, read every page, and keep what was
+    published or reviewed in the window; plain edits of old advisories are
+    dropped.
+    """
     advisories = []
     headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
     if GITHUB_TOKEN:
         headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
 
-    params: dict = {"per_page": 100, "sort": "published", "direction": "desc", "type": "reviewed"}
+    params: dict | None = {"per_page": 100, "sort": "updated", "direction": "desc", "type": "reviewed"}
     if since:
-        params["published"] = f">{since.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+        params["modified"] = f">{since.strftime('%Y-%m-%dT%H:%M:%SZ')}"
 
     try:
-        resp = httpx.get(
-            "https://api.github.com/advisories",
-            headers=headers, params=params, timeout=30,
-        )
-        resp.raise_for_status()
+        items: list[dict] = []
+        url: str | None = "https://api.github.com/advisories"
+        for _ in range(GH_ADVISORY_MAX_PAGES):
+            resp = httpx.get(url, headers=headers, params=params, timeout=30)
+            resp.raise_for_status()
+            items.extend(resp.json())
+            url    = resp.links.get("next", {}).get("url")
+            params = None          # the next-page URL already carries the query
+            if not url:
+                break
+        if url:
+            # More pages than the cap: what was read is still used, but the
+            # window is incomplete, so the cursor must not move past it.
+            log.error(f"GitHub Advisory: more than {GH_ADVISORY_MAX_PAGES} pages modified since "
+                      f"the cursor; the rest were not read")
+            _FETCH_FAILURES.add("GitHub Advisory")
 
-        for item in resp.json():
+        edits = 0
+        for item in items:
+            if since:
+                newest = max((t for t in (_gh_time(item.get("published_at")),
+                                          _gh_time(item.get("github_reviewed_at"))) if t),
+                             default=None)
+                if newest is not None and newest <= since:
+                    edits += 1     # an edit to an advisory that was already out
+                    continue
             packages        = []
             affected_ranges = []
 
