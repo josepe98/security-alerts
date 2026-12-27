@@ -1576,8 +1576,16 @@ def send_alerts(to_notify: list[tuple[Advisory, str, str]],
                 f"Packages: {', '.join(adv.packages[:10]) or '—'}\n"
                 f"Published: {adv.published}\n\n"
                 f"{adv.description}\n\n{adv.url}")
-        _send(subject, html, text)
-        emails_sent += 1
+        try:
+            _send(subject, html, text)
+            emails_sent += 1
+        except Exception as e:
+            # A send failure must not end the run: state would not be saved and
+            # the alert would be lost. Its triage file is already written; put
+            # it in the daily digest, which retries until it is delivered.
+            log.error(f"Alert email FAILED to send, moved to the digest: {adv.id}: "
+                      f"{type(e).__name__}: {e}")
+            _queue_for_digest(adv, severity, reason, filename, hits)
 
     # MEDIUM never gets its own email: an exposed one shows in the digest's live
     # list (from its triage file) for as long as it stays exposed.
