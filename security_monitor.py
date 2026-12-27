@@ -168,6 +168,17 @@ GITHUB_TOKEN          = os.environ.get("GITHUB_TOKEN")  # Optional but recommend
 anthropic = Anthropic(api_key=ANTHROPIC_API_KEY)
 
 SEVERITY_RANK = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "UNKNOWN": 0}
+# Other vocabularies for the same levels (GitHub and OSV say MODERATE).
+_SEVERITY_ALIASES = {"MODERATE": "MEDIUM", "IMPORTANT": "HIGH", "SEVERE": "HIGH"}
+
+
+def _normalize_severity(raw: str | None) -> str:
+    """Map a source's severity word onto SEVERITY_RANK. A word we do not know
+    becomes UNKNOWN, which is still scored, instead of ranking as 0 and being
+    dropped without a trace."""
+    sev = (raw or "").strip().upper()
+    sev = _SEVERITY_ALIASES.get(sev, sev)
+    return sev if sev in SEVERITY_RANK else "UNKNOWN"
 
 
 # ── Fetch health ──────────────────────────────────────────────────────────────
@@ -472,7 +483,7 @@ class Advisory:
         self.source          = source
         self.title           = title
         self.description     = description
-        self.severity        = severity.upper() if severity else "UNKNOWN"
+        self.severity        = _normalize_severity(severity)
         self.url             = url
         self.published       = published
         self.packages        = packages or []
@@ -492,8 +503,13 @@ def check_exposure(advisory: Advisory,
     install directory owning the lock file.
     exposed = True | False | None (None = version parse failed)
     """
-    hits = []
-    seen = set()  # avoid duplicate hits for the same pkg+version+project
+    # One hit per pkg+version+install dir, judged against EVERY range the
+    # advisory lists for that package. Advisories commonly carry one range per
+    # release line ("< 0.36.0" and ">= 1.0.0, < 1.22.0"); a version is exposed
+    # if it falls in any of them. (Until 2026-12-27 only the first range was
+    # tested and the rest were skipped as "duplicates", so a 1.x install was
+    # reported not affected whenever the 0.x range came first.)
+    by_key: dict[tuple, dict] = {}
 
     for ar in advisory.affected_ranges:
         eco      = ar["ecosystem"]
@@ -525,11 +541,6 @@ def check_exposure(advisory: Advisory,
             # Strip Go "v" prefix from installed version strings before comparison
             if eco == "go" and version_str.startswith("v"):
                 version_str = version_str[1:]
-            key = (name, version_str, path)
-            if key in seen:
-                continue
-            seen.add(key)
-
             exposed: bool | None = None
             if spec_set is not None:
                 try:
@@ -537,11 +548,17 @@ def check_exposure(advisory: Advisory,
                 except InvalidVersion:
                     pass
 
-            hits.append({"pkg": name, "version": version_str,
-                         "project": project, "path": path,
-                         "fix": fix, "exposed": exposed})
+            key  = (name, version_str, path)
+            prev = by_key.get(key)
+            # True beats None (could not compare) beats False; the first range
+            # that reaches a level keeps its own fix version.
+            rank = {True: 2, None: 1, False: 0}
+            if prev is None or rank[exposed] > rank[prev["exposed"]]:
+                by_key[key] = {"pkg": name, "version": version_str,
+                               "project": project, "path": path,
+                               "fix": fix, "exposed": exposed}
 
-    return hits
+    return list(by_key.values())
 
 
 # ── Fetchers ──────────────────────────────────────────────────────────────────
@@ -767,100 +784,222 @@ def fetch_github_advisories(since: datetime | None) -> list[Advisory]:
     return advisories
 
 
-def fetch_osv(installed: dict[str, dict[str, list[tuple[str, str, str]]]]) -> list[Advisory]:
-    """Batch-query OSV for all packages in the stack across all tracked ecosystems."""
+# OSV's /v1/querybatch answers with vulnerability IDS ONLY ({"id", "modified"}):
+# no summary, severity or affected ranges. Each new ID needs its own
+# /v1/vulns/{id} request before it can be judged. (Until 2026-12-27 the batch
+# result was parsed as if it were the full record, so every OSV advisory had no
+# title, no severity and no ranges, was scored "not relevant", and was marked
+# seen. The channel ran hourly for months and never produced one alert.)
+OSV_DETAIL_CAP = 1000        # detail requests per run; the rest wait for the next run
+_OSV_RAW_SEEN: set[str] = set()   # raw OSV ids whose detail was fetched this run
+_OSV_STATS: dict = {}
+
+
+def _osv_events_to_ranges(events: list[dict]) -> list[tuple[str, str | None]]:
+    """Split an OSV events list into one (specifier, fixed) per introduced…fixed
+    interval. A range may hold several intervals; `last_affected` closes one
+    inclusively."""
+    out: list[tuple[str, str | None]] = []
+    introduced: str | None = None
+    for ev in events:
+        if "introduced" in ev:
+            introduced = ev["introduced"]
+        elif "fixed" in ev or "last_affected" in ev:
+            lo = f">= {introduced}" if introduced and introduced not in ("0", "0.0.0") else ">= 0.0.0"
+            if "fixed" in ev:
+                out.append((f"{lo}, < {ev['fixed']}", ev["fixed"]))
+            else:
+                out.append((f"{lo}, <= {ev['last_affected']}", None))
+            introduced = None
+    if introduced is not None:      # open-ended: no fix yet
+        lo = f">= {introduced}" if introduced not in ("0", "0.0.0") else ">= 0.0.0"
+        out.append((lo, None))
+    return out
+
+
+def _osv_advisory_id(vuln: dict) -> str:
+    """The same advisory must have the same id whichever feed delivers it, so a
+    GHSA seen through OSV and through GitHub is one item, one triage file."""
+    vid = vuln.get("id", "")
+    if vid.startswith("GHSA-"):
+        return f"ghsa:{vid}"
+    for alias in vuln.get("aliases", []) or []:
+        if alias.startswith("GHSA-"):
+            return f"ghsa:{alias}"
+    return f"osv:{vid}"
+
+
+def _osv_vuln_to_advisory(vuln: dict) -> Advisory | None:
+    """Full OSV record (/v1/vulns/{id}) → Advisory."""
+    vid = vuln.get("id", "")
+    if not vid:
+        return None
+
+    severity    = "UNKNOWN"
+    db_specific = vuln.get("database_specific") or {}
+    if isinstance(db_specific.get("severity"), str):
+        severity = db_specific["severity"]
+    if _normalize_severity(severity) == "UNKNOWN":
+        for sev_entry in vuln.get("severity", []) or []:
+            try:
+                base = float(str(sev_entry.get("score", "")).rsplit("/", 1)[-1])
+            except (ValueError, IndexError):
+                continue
+            severity = ("CRITICAL" if base >= 9.0 else "HIGH" if base >= 7.0
+                        else "MEDIUM" if base >= 4.0 else "LOW")
+            break
+    if vid.startswith("MAL-"):      # malicious package: always the top level
+        severity = "CRITICAL"
+
+    packages:        list[str]  = []
+    affected_ranges: list[dict] = []
+    for affected in vuln.get("affected", []) or []:
+        pkg = affected.get("package") or {}
+        if not pkg.get("name"):
+            continue
+        eco_raw  = pkg.get("ecosystem", "")
+        eco      = _normalize_eco(eco_raw)
+        pkg_name = pkg["name"].lower()
+        label    = f"{eco_raw}/{pkg['name']}"
+        if label not in packages:
+            packages.append(label)
+        if eco not in INTERNAL_TO_OSV_ECO:
+            continue
+        for rng in affected.get("ranges", []) or []:
+            if rng.get("type") not in ("SEMVER", "ECOSYSTEM"):
+                continue            # GIT ranges are commit hashes
+            for specifier, fixed in _osv_events_to_ranges(rng.get("events", [])):
+                affected_ranges.append({"ecosystem": eco, "name": pkg_name,
+                                        "specifier": specifier, "fixed": fixed})
+
+    ghsa = _osv_advisory_id(vuln)
+    url  = (f"https://github.com/advisories/{ghsa[5:]}" if ghsa.startswith("ghsa:")
+            else f"https://osv.dev/vulnerability/{vid}")
+    return Advisory(
+        id              = ghsa,
+        source          = "OSV",
+        title           = vuln.get("summary") or vid,
+        description     = (vuln.get("details") or vuln.get("summary") or "")[:2000],
+        severity        = severity,
+        url             = url,
+        published       = vuln.get("published", ""),
+        packages        = packages,
+        affected_ranges = affected_ranges,
+    )
+
+
+def fetch_osv(installed: dict[str, dict[str, list[tuple[str, str, str]]]],
+              skip_ids: set[str] | None = None) -> list[Advisory]:
+    """Ask OSV which advisories exist for every package in the stack, then fetch
+    the full record of each one not already in `skip_ids` (the seen ids).
+
+    A detail request that fails is reported as an OSV failure and its advisory
+    is NOT returned, so it is not marked seen and is asked for again next run.
+    """
+    skip_ids = skip_ids or set()
+    _OSV_RAW_SEEN.clear()
+    _OSV_STATS.clear()
+
     queries = []
     for eco_key, osv_eco in INTERNAL_TO_OSV_ECO.items():
         for pkg in installed.get(eco_key, {}):
             queries.append({"package": {"name": pkg, "ecosystem": osv_eco}})
-
     if not queries:
         return []
 
-    advisories: list[Advisory] = []
-    seen_osv_ids: set[str]     = set()
-
+    # ── 1. ids ────────────────────────────────────────────────────────────────
+    ids: list[str] = []
+    truncated = 0
     for chunk_start in range(0, len(queries), 1000):
         chunk = queries[chunk_start:chunk_start + 1000]
         try:
-            resp = httpx.post(
-                "https://api.osv.dev/v1/querybatch",
-                json={"queries": chunk},
-                timeout=60,
-            )
+            resp = httpx.post("https://api.osv.dev/v1/querybatch",
+                              json={"queries": chunk}, timeout=60)
             resp.raise_for_status()
-
             for result in resp.json().get("results", []):
-                for vuln in result.get("vulns", []):
+                if result.get("next_page_token"):
+                    truncated += 1
+                for vuln in result.get("vulns", []) or []:
                     vid = vuln.get("id", "")
-                    if not vid or vid in seen_osv_ids:
-                        continue
-                    seen_osv_ids.add(vid)
-
-                    # Severity
-                    severity    = "UNKNOWN"
-                    db_specific = vuln.get("database_specific", {})
-                    if isinstance(db_specific.get("severity"), str):
-                        severity = db_specific["severity"].upper()
-
-                    if severity == "UNKNOWN":
-                        for sev_entry in vuln.get("severity", []):
-                            score_str = sev_entry.get("score", "")
-                            try:
-                                base = float(score_str.rsplit("/", 1)[-1])
-                                if base >= 9.0:   severity = "CRITICAL"
-                                elif base >= 7.0: severity = "HIGH"
-                                elif base >= 4.0: severity = "MEDIUM"
-                                else:             severity = "LOW"
-                                break
-                            except (ValueError, IndexError):
-                                pass
-
-                    # Packages + affected version ranges
-                    packages        = []
-                    affected_ranges = []
-
-                    for affected in vuln.get("affected", []):
-                        pkg = affected.get("package", {})
-                        if not pkg.get("name"):
-                            continue
-
-                        eco_raw  = pkg.get("ecosystem", "")
-                        eco      = _normalize_eco(eco_raw)
-                        pkg_name = pkg["name"].lower()
-                        packages.append(f"{eco_raw}/{pkg['name']}")
-
-                        if eco not in INTERNAL_TO_OSV_ECO:
-                            continue
-
-                        for rng in affected.get("ranges", []):
-                            if rng.get("type") != "SEMVER":
-                                continue
-                            specifier, fixed = _osv_events_to_specifier(rng.get("events", []))
-                            affected_ranges.append({
-                                "ecosystem": eco,
-                                "name":      pkg_name,
-                                "specifier": specifier,
-                                "fixed":     fixed,
-                            })
-
-                    advisories.append(Advisory(
-                        id              = f"osv:{vid}",
-                        source          = "OSV",
-                        title           = vuln.get("summary", vid),
-                        description     = vuln.get("details", vuln.get("summary", ""))[:2000],
-                        severity        = severity,
-                        url             = f"https://osv.dev/vulnerability/{vid}",
-                        published       = vuln.get("published", ""),
-                        packages        = packages,
-                        affected_ranges = affected_ranges,
-                    ))
+                    if vid and vid not in ids:
+                        ids.append(vid)
         except Exception as e:
             log.error(f"OSV batch query failed (chunk {chunk_start}): {e}")
             _FETCH_FAILURES.add("OSV")
+    if truncated:
+        log.warning(f"OSV: {truncated} package(s) have more advisories than one page holds; "
+                    f"the extra pages are not read")
 
-    log.info(f"OSV: {len(advisories)} unique advisories fetched")
+    # ── 2. full records for the ids not seen before ───────────────────────────
+    todo = [v for v in ids if f"osv:{v}" not in skip_ids and f"ghsa:{v}" not in skip_ids]
+    held = max(0, len(todo) - OSV_DETAIL_CAP)
+    todo = todo[:OSV_DETAIL_CAP]
+
+    advisories: list[Advisory] = []
+    by_id:      set[str]       = set()
+    failed = no_ranges = 0
+    if todo:
+        with httpx.Client(timeout=30) as client:
+            for vid in todo:
+                try:
+                    resp = client.get(f"https://api.osv.dev/v1/vulns/{vid}")
+                    resp.raise_for_status()
+                    adv = _osv_vuln_to_advisory(resp.json())
+                except Exception as e:
+                    failed += 1
+                    if failed <= 3:
+                        log.error(f"OSV detail fetch failed ({vid}): {e}")
+                    continue
+                _OSV_RAW_SEEN.add(vid)
+                if adv is None or adv.id in by_id:
+                    continue
+                by_id.add(adv.id)
+                if not adv.affected_ranges:
+                    no_ranges += 1
+                advisories.append(adv)
+    if failed:
+        log.error(f"OSV: {failed} of {len(todo)} detail request(s) failed; those advisories "
+                  f"are not marked seen and are retried next run")
+        _FETCH_FAILURES.add("OSV")
+    if advisories and no_ranges == len(advisories):
+        # Every record came back without a version range: the response shape has
+        # changed (or is being misread again). Say so; do not pass it off as quiet.
+        log.error(f"OSV: none of {len(advisories)} fetched record(s) has a version range — "
+                  f"exposure cannot be checked; treating the OSV fetch as failed")
+        _FETCH_FAILURES.add("OSV")
+
+    _OSV_STATS.update(ids=len(ids), new=len(todo), held=held, failed=failed,
+                      fetched=len(advisories), no_ranges=no_ranges)
+    log.info(f"OSV: {len(ids)} advisory id(s) for the stack, {len(todo)} not seen before"
+             f"{f' (+{held} held for next run)' if held else ''}, "
+             f"{len(advisories)} full record(s) fetched, {no_ranges} without a version range")
     return advisories
+
+
+def osv_exposed(advisories: list[Advisory], installed: dict) -> list[tuple[Advisory, str, str]]:
+    """OSV advisories are found BY installed package and carry version ranges,
+    so whether they apply is a version comparison, not a judgement call: no LLM.
+    Returns (advisory, reason, severity) for those whose range contains an
+    installed version (or whose version could not be compared — unknown is not
+    safe). MEDIUM and up only, as for every other source; an advisory with no
+    stated severity counts as MEDIUM."""
+    out = []
+    low = 0
+    for adv in advisories:
+        hits = check_exposure(adv, installed)
+        live = [h for h in hits if h["exposed"] is not False]
+        if not live:
+            continue
+        severity = adv.severity if adv.severity != "UNKNOWN" else "MEDIUM"
+        if SEVERITY_RANK[severity] < 2:
+            low += 1
+            continue
+        where = ", ".join(sorted({f"{h['pkg']} {h['version']} in {h['project']}" for h in live}))[:300]
+        verb  = "is inside" if any(h["exposed"] for h in live) else "could not be compared with"
+        out.append((adv, f"Installed version {verb} the advisory's affected range: {where}.", severity))
+    if low:
+        log.info(f"OSV: {low} exposed advisory(ies) are LOW severity — not alerted")
+    return out
 
 
 # ── Relevance scoring ─────────────────────────────────────────────────────────
@@ -1732,7 +1871,13 @@ def main():
     all_advisories.extend(fetch_bleeping_computer())
     all_advisories.extend(fetch_krebs())
     all_advisories.extend(fetch_github_advisories(since))
-    all_advisories.extend(fetch_osv(augmented))
+    # One-time: before 2026-12-27 OSV ids were marked seen without their record
+    # ever being read (see fetch_osv). Forget them so each is judged once.
+    if not state.get("osv_records_read"):
+        stale = {i for i in seen_ids if i.startswith("osv:")}
+        seen_ids -= stale
+        log.info(f"OSV: forgetting {len(stale)} id(s) that were marked seen without being read")
+    all_advisories.extend(fetch_osv(augmented, skip_ids=seen_ids))
 
     failed     = set(_FETCH_FAILURES)
     all_failed = track_fetch_health(state, failed, run_started)
@@ -1750,16 +1895,28 @@ def main():
 
     for adv in all_advisories:
         seen_ids.add(adv.id)
+    seen_ids.update(f"osv:{vid}" for vid in _OSV_RAW_SEEN)
+    if "OSV" not in failed:
+        state["osv_records_read"] = True
 
     # ── Score relevance ────────────────────────────────────────────────────────
     to_notify: list[tuple[Advisory, str, str]] = []
+    # OSV: decided by version comparison (osv_exposed), never by the LLM.
+    osv_new        = [a for a in new_advisories if a.source == "OSV"]
+    new_advisories = [a for a in new_advisories if a.source != "OSV"]
+    osv_hits       = osv_exposed(osv_new, installed)
+    if osv_new:
+        log.info(f"OSV: {len(osv_new)} new advisory(ies) checked against installed versions, "
+                 f"{len(osv_hits)} exposed at MEDIUM or above")
+    to_notify.extend(osv_hits)
+
     if new_advisories:
         candidates = [a for a in new_advisories if SEVERITY_RANK.get(a.severity, 0) >= 2 or a.severity == "UNKNOWN"]
         log.info(f"Candidates for relevance scoring (MEDIUM+ or UNKNOWN): {len(candidates)}")
 
         if candidates:
             relevant  = score_relevance(candidates, stack_context)
-            to_notify = [(a, r, s) for a, r, s in relevant if SEVERITY_RANK.get(s, 0) >= 2]
+            to_notify += [(a, r, s) for a, r, s in relevant if SEVERITY_RANK.get(s, 0) >= 2]
 
     # ── Notify ─────────────────────────────────────────────────────────────────
     emails_sent = 0
